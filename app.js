@@ -22,6 +22,9 @@
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     minus: '<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
     chevron: '<svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+    pin: '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3v2H7v-2l3-3z"/><path d="M12 15v5"/></svg>',
+    link: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+    star: '<svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" fill="currentColor" stroke="none"/></svg>',
   };
 
   const $ = (s, r = document) => r.querySelector(s);
@@ -49,6 +52,7 @@
   let session = syncCfg ? readJSON(SYNC_SESSION_KEY) : null;
   const sync = { running: false, again: false, timer: null, status: 'idle', message: '', lastTry: 0, lastAt: Number(localStorage.getItem(SYNC_LAST_KEY)) || null };
   let pendingRender = false;
+  let editingNoteId = null;          // Notiz, die gerade im Editor offen ist
 
   /* ---------- Datum ---------- */
   const pad = (n) => String(n).padStart(2, '0');
@@ -104,10 +108,91 @@
       version: DATA_VERSION,
       lastDate: dateStr(),
       tasks: [],
+      notes: [],
+      wishes: [],
       deleted: {},                       // Löschmarken für den Abgleich: id -> Zeitpunkt
       missed: { date: null, items: [] },
-      ui: { tab: 'today', missedOpen: true, groups: { daily: true, weekly: true, once: true } },
+      ui: { tab: 'today', missedOpen: true, boughtOpen: false, groups: { daily: true, weekly: true, once: true } },
     };
+  }
+
+  /* ---------- Notizen und Wünsche ---------- */
+  // Die Kennung verrät die Art: "n-..." Notiz, "w-..." Wunsch, alles andere Aufgabe.
+  const COLLECTIONS = ['tasks', 'notes', 'wishes'];
+  const collOf = (id) => (String(id).startsWith('n-') ? 'notes' : String(id).startsWith('w-') ? 'wishes' : 'tasks');
+  const withPrefix = (id, p) => (id ? (String(id).startsWith(p) ? String(id) : p + String(id)) : p + uid());
+
+  function normalizeNote(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const title = String(raw.title ?? '').slice(0, 200);
+    const text = String(raw.text ?? raw.body ?? '').slice(0, 50000);
+    if (!title.trim() && !text.trim()) return null;
+    const createdAt = parseNum(raw.createdAt) || Date.now();
+    return {
+      id: withPrefix(raw.id, 'n-'),
+      title,
+      text,
+      pinned: !!raw.pinned,
+      createdAt,
+      editedAt: parseNum(raw.editedAt) || parseNum(raw.updatedAt) || createdAt,
+      updatedAt: parseNum(raw.updatedAt) || createdAt,
+    };
+  }
+
+  function parsePrice(v) {
+    if (v === null || v === undefined || v === '') return null;
+    if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? round(v) : null;
+    let s = String(v).replace(/[^\d,.-]/g, '');
+    if (s.includes(',') && s.includes('.')) s = s.replace(/\./g, '');    // 1.299,00
+    const n = parseNum(s);
+    return n !== null && n >= 0 ? Math.round(n * 100) / 100 : null;
+  }
+
+  function normalizeUrl(s) {
+    s = String(s || '').trim();
+    if (!s) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+    try {
+      const u = new URL(s);
+      // Nur echte Adressen mit Endung wie .de oder .com (oder localhost)
+      if (!/^https?:$/.test(u.protocol) || !(/\.[a-z]{2,}$/i.test(u.hostname) || u.hostname === 'localhost')) return null;
+      return u.href;
+    } catch (e) { return null; }
+  }
+  function hostOf(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
+  }
+
+  function normalizeWish(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const name = String(raw.name ?? raw.title ?? '').trim().slice(0, 200);
+    if (!name) return null;
+    const createdAt = parseNum(raw.createdAt) || Date.now();
+    const bought = !!raw.bought;
+    return {
+      id: withPrefix(raw.id, 'w-'),
+      name,
+      url: normalizeUrl(raw.url ?? raw.link) || '',
+      price: parsePrice(raw.price),
+      note: String(raw.note ?? '').slice(0, 2000),
+      important: !!(raw.important || raw.priority === 'important' || raw.priority === 'high'),
+      bought,
+      boughtAt: bought ? (parseNum(raw.boughtAt) || createdAt) : null,
+      createdAt,
+      updatedAt: parseNum(raw.updatedAt) || createdAt,
+    };
+  }
+
+  function normalizeList(list, fn) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of Array.isArray(list) ? list : []) {
+      const x = fn(raw);
+      if (!x || seen.has(x.id)) continue;
+      seen.add(x.id);
+      out.push(x);
+    }
+    return out;
   }
 
   /* Macht aus beliebigen alten oder importierten Daten eine gültige Aufgabe.
@@ -218,13 +303,16 @@
     if (s && typeof s === 'object') {
       st.lastDate = isDateStr(s.lastDate) ? s.lastDate : isDateStr(s.date) ? s.date : dateStr();
       st.tasks = normalizeTasks(s.tasks ?? s.aufgaben, st.lastDate);
+      st.notes = normalizeList(s.notes, normalizeNote);
+      st.wishes = normalizeList(s.wishes, normalizeWish);
       st.missed = normalizeMissed(s.missed);
       if (s.deleted && typeof s.deleted === 'object') {
         for (const [id, ts] of Object.entries(s.deleted)) if (Number(ts) > 0) st.deleted[id] = Number(ts);
       }
       if (s.ui && typeof s.ui === 'object') {
-        st.ui.tab = s.ui.tab === 'all' ? 'all' : 'today';
+        st.ui.tab = ['today', 'all', 'notes', 'wishes'].includes(s.ui.tab) ? s.ui.tab : 'today';
         st.ui.missedOpen = s.ui.missedOpen !== false;
+        st.ui.boughtOpen = s.ui.boughtOpen === true;
         st.ui.groups = { ...st.ui.groups, ...(s.ui.groups || {}) };
       }
     }
@@ -239,9 +327,16 @@
     const { updatedAt, stateDate, timer, ...rest } = t;
     return JSON.stringify([rest, timer.elapsed, timer.startedAt]);
   }
+  // Notizen und Wünsche: alles außer dem Zeitstempel zählt.
+  function fingerprintAny(x) {
+    if (x.timer) return fingerprint(x);
+    const { updatedAt, ...rest } = x;
+    return JSON.stringify(rest);
+  }
+  const allItems = () => COLLECTIONS.flatMap((c) => state[c]);
   function rememberAll() {
     fpCache.clear();
-    state.tasks.forEach((t) => fpCache.set(t.id, fingerprint(t)));
+    allItems().forEach((x) => fpCache.set(x.id, fingerprintAny(x)));
   }
 
   let state = load();
@@ -250,10 +345,10 @@
     const now = Date.now();
     let changed = false;
     const ids = new Set();
-    for (const t of state.tasks) {
+    for (const t of allItems()) {
       ids.add(t.id);
       if (state.deleted[t.id]) delete state.deleted[t.id];
-      const fp = fingerprint(t);
+      const fp = fingerprintAny(t);
       if (fpCache.get(t.id) !== fp) {
         t.updatedAt = Math.max(now, (t.updatedAt || 0) + 1);
         fpCache.set(t.id, fp);
@@ -462,8 +557,9 @@
     return `<span>${fmtNum(t.amount)}/${fmtNum(t.target)}${unit}</span>${bonus}`;
   }
 
-  const actionsHTML = `<div class="row-actions">
-      <button type="button" class="act act-edit" data-act="edit" aria-label="Bearbeiten">${ICON.pencil}</button>
+  // Knöpfe hinter der Karte: oben grau (Stift oder Stecknadel), unten rot (Mülleimer).
+  const actionsHTML = (top = { act: 'edit', icon: ICON.pencil, label: 'Bearbeiten' }) => `<div class="row-actions">
+      <button type="button" class="act act-edit" data-act="${top.act}" aria-label="${top.label}">${top.icon}</button>
       <button type="button" class="act act-del" data-act="delete" aria-label="Löschen">${ICON.trash}</button>
     </div>`;
 
@@ -512,7 +608,7 @@
     }
     const meta = left || right ? `<div class="card-meta"><div class="t-left">${left}</div>${right}</div>` : '';
 
-    return `<div class="row" data-id="${esc(t.id)}">${actionsHTML}
+    return `<div class="row" data-id="${esc(t.id)}">${actionsHTML()}
       <article class="${cls.join(' ')}">
         <div class="card-main">${lead}<div class="title">${typeIco(t.type)}<span class="title-text">${esc(t.title)}</span></div>${stepper}</div>
         ${bar}${meta}
@@ -533,7 +629,7 @@
     if (t.minMinutes) parts.push(`mind. ${t.minMinutes} Min`);
     if (t.deadline) parts.push(`bis ${t.deadline}`);
     const doneCls = t.type === 'once' && isDone(t) ? ' is-done' : '';
-    return `<div class="row" data-id="${esc(t.id)}">${actionsHTML}
+    return `<div class="row" data-id="${esc(t.id)}">${actionsHTML()}
       <article class="card swipe-card all-card${doneCls}">
         <div class="title">${typeIco(t.type)}<span class="title-text">${esc(t.title)}</span></div>
         ${parts.length ? `<div class="all-meta">${parts.join(' · ')}</div>` : ''}
@@ -625,13 +721,124 @@
     view.innerHTML = groups.join('');
   }
 
+  /* =====================================================================
+     Notizen: Liste
+     ===================================================================== */
+  const URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>"'()]+[^\s<>"'().,;:!?]/gi;
+
+  // Text sicher als HTML ausgeben, Links antippbar machen.
+  function linkify(text) {
+    let out = '';
+    let last = 0;
+    for (const m of String(text).matchAll(URL_RE)) {
+      out += esc(text.slice(last, m.index));
+      const href = normalizeUrl(m[0]);
+      out += href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(m[0])}</a>` : esc(m[0]);
+      last = m.index + m[0].length;
+    }
+    return out + esc(text.slice(last));
+  }
+  const linksIn = (text) => [...new Set([...String(text).matchAll(URL_RE)].map((m) => normalizeUrl(m[0])).filter(Boolean))];
+
+  function fmtStamp(ts) {
+    const d = new Date(ts);
+    const day = dateStr(d);
+    const time = d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    const diff = daysBetween(day, dateStr());
+    if (diff === 0) return `Heute, ${time}`;
+    if (diff === 1) return `Gestern, ${time}`;
+    const opts = { day: 'numeric', month: 'short' };
+    if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+    return new Intl.DateTimeFormat('de-DE', opts).format(d);
+  }
+
+  function noteParts(n) {
+    const lines = n.text.split('\n');
+    if (n.title.trim()) return { head: n.title.trim(), body: n.text.trim() };
+    const first = lines.findIndex((l) => l.trim());
+    return { head: (lines[first] || '').trim(), body: lines.slice(first + 1).join('\n').trim() };
+  }
+
+  function noteCardHTML(n) {
+    const { head, body } = noteParts(n);
+    const pinTop = n.pinned
+      ? { act: 'pin', icon: ICON.pin, label: 'Lösen' }
+      : { act: 'pin', icon: ICON.pin, label: 'Anheften' };
+    return `<div class="row" data-id="${esc(n.id)}" data-kind="note">${actionsHTML(pinTop)}
+      <article class="card swipe-card note-card${n.pinned ? ' is-pinned' : ''}" data-act="open-note">
+        <div class="note-head">${n.pinned ? `<span class="note-pin" aria-label="Angeheftet">${ICON.pin}</span>` : ''}<span class="note-head-text">${linkify(head)}</span></div>
+        ${body ? `<div class="note-preview">${linkify(body)}</div>` : ''}
+        <div class="note-date">${fmtStamp(n.editedAt)}</div>
+      </article></div>`;
+  }
+
+  function renderNotes() {
+    const q = $('#noteSearch').value.trim().toLowerCase();
+    const all = state.notes.slice().sort((a, b) => (b.pinned - a.pinned) || (b.editedAt - a.editedAt));
+    const list = q ? all.filter((n) => (n.title + '\n' + n.text).toLowerCase().includes(q)) : all;
+    $('#noteSearch').hidden = !state.notes.length;
+    $('#noteEmpty').hidden = state.notes.length > 0;
+    $('#noteList').innerHTML = list.length
+      ? list.map(noteCardHTML).join('')
+      : (state.notes.length ? '<p class="group-empty">Keine Treffer.</p>' : '');
+  }
+
+  /* =====================================================================
+     Wunschliste: Liste
+     ===================================================================== */
+  const eur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+
+  function wishCardHTML(w) {
+    const host = w.url ? hostOf(w.url) : '';
+    return `<div class="row" data-id="${esc(w.id)}" data-kind="wish">${actionsHTML()}
+      <article class="card swipe-card wish-card${w.bought ? ' is-done' : ''}">
+        <div class="card-main">
+          <button type="button" class="check" data-act="wish-toggle" role="checkbox" aria-checked="${w.bought}" aria-label="Gekauft"><span class="box">${ICON.check}</span></button>
+          <div class="title"><span class="title-text">${esc(w.name)}</span>${w.important ? `<span class="wish-star" title="Wichtig" aria-label="Wichtig">${ICON.star}</span>` : ''}</div>
+          ${w.price !== null ? `<span class="wish-price">${eur.format(w.price)}</span>` : ''}
+        </div>
+        ${host || w.note ? `<div class="wish-meta">
+          ${host ? `<a class="wish-link" href="${esc(w.url)}" target="_blank" rel="noopener noreferrer" aria-label="Link öffnen: ${esc(host)}">${ICON.link}<span>${esc(host)}</span></a>` : ''}
+          ${w.note ? `<span class="wish-note">${esc(w.note)}</span>` : ''}
+        </div>` : ''}
+      </article></div>`;
+  }
+
+  function renderWishes() {
+    const open = state.wishes.filter((w) => !w.bought)
+      .sort((a, b) => (b.important - a.important) || (b.createdAt - a.createdAt));
+    const bought = state.wishes.filter((w) => w.bought).sort((a, b) => (b.boughtAt || 0) - (a.boughtAt || 0));
+    const priced = open.filter((w) => w.price !== null);
+    const sum = priced.reduce((s, w) => s + w.price, 0);
+    $('#wishSum').textContent = open.length
+      ? `${open.length} ${open.length === 1 ? 'Wunsch' : 'Wünsche'}${priced.length ? ` · ${eur.format(sum)}` : ''}`
+      : (bought.length ? 'Alle Wünsche erfüllt.' : '');
+    $('#wishSum').hidden = !state.wishes.length;
+    $('#wishEmpty').hidden = state.wishes.length > 0;
+    $('#wishList').innerHTML = open.map(wishCardHTML).join('');
+    const isOpen = state.ui.boughtOpen;
+    $('#wishBought').innerHTML = bought.length ? `<section class="group">
+        <button type="button" class="group-head" data-act="bought-toggle" aria-expanded="${isOpen}">
+          <span>Gekauft</span><span class="count">${bought.length}</span>${ICON.chevron}
+        </button>
+        <div class="list"${isOpen ? '' : ' hidden'}>${bought.map(wishCardHTML).join('')}</div>
+      </section>` : '';
+  }
+
   function render() {
     openRowEl = null;
     renderHeader();
-    const isToday = state.ui.tab === 'today';
-    $('#viewToday').hidden = !isToday;
-    $('#viewAll').hidden = isToday;
-    if (isToday) { renderMissed(); renderToday(); } else { renderAll(); }
+    const tab = state.ui.tab;
+    $('#viewToday').hidden = tab !== 'today';
+    $('#viewAll').hidden = tab !== 'all';
+    $('#viewNotes').hidden = tab !== 'notes';
+    $('#viewWishes').hidden = tab !== 'wishes';
+    $('#progress').hidden = !(tab === 'today' || tab === 'all');
+    $('#fab').setAttribute('aria-label', { notes: 'Notiz anlegen', wishes: 'Wunsch hinzufügen' }[tab] || 'Aufgabe hinzufügen');
+    if (tab === 'today') { renderMissed(); renderToday(); }
+    else if (tab === 'all') renderAll();
+    else if (tab === 'notes') renderNotes();
+    else renderWishes();
   }
 
   /* ---------- Tick: nur Anzeigen aktualisieren, nichts hochzählen ---------- */
@@ -746,7 +953,7 @@
     $('#fTimeLabel').textContent = 'Zeit und Frist' + (extra.length && !form.timeOpen ? ` · ${extra.join(' · ')}` : '');
   }
 
-  function openForm(task) {
+  function openForm(task, prefillTitle = '') {
     closeOpenRow(false);
     form.editingId = task ? task.id : null;
     form.type = task ? task.type : 'daily';
@@ -754,7 +961,7 @@
     form.days = new Set(task && task.type === 'weekly' ? task.weekdays : []);
     $('#formTitle').textContent = task ? 'Aufgabe bearbeiten' : 'Neue Aufgabe';
     $('#fSubmit').textContent = task ? 'Speichern' : 'Hinzufügen';
-    $('#fTitle').value = task ? task.title : '';
+    $('#fTitle').value = task ? task.title : prefillTitle;
     $('#fDate').value = task && task.type === 'once' ? task.date : dateStr();
     $('#fTarget').value = task && task.goal === 'amount' ? fmtNum(task.target) : '';
     $('#fUnit').value = task && task.goal === 'amount' ? task.unit : '';
@@ -898,6 +1105,211 @@
     if (e.key === 'Enter' && dialogEnterValue !== undefined) { e.preventDefault(); finishDialog(dialogEnterValue); }
   });
 
+  /* =====================================================================
+     Notiz-Editor: speichert beim Tippen, leere Notizen verschwinden
+     ===================================================================== */
+  const anyOverlay = () => ['#sheet', '#dialog', '#noteSheet', '#wishSheet'].some((s) => !$(s).hidden);
+  let noteSaveT = null;
+
+  function openNote(note) {
+    closeOpenRow(false);
+    editingNoteId = note ? note.id : null;
+    $('#nTitle').value = note ? note.title : '';
+    $('#nText').value = note ? note.text : '';
+    $('#nStatus').textContent = note ? `Geändert ${fmtStamp(note.editedAt)}` : '';
+    updateNoteLinks();
+    $('#noteSheet').hidden = false;
+    document.body.style.overflow = 'hidden';
+    const ta = $('#nText');
+    // Neue Notiz: sofort lostippen. Bestehende: Cursor ans Ende, Tastatur erst beim Antippen.
+    if (!note) ta.focus();
+    else ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  function updateNoteLinks() {
+    const links = linksIn($('#nTitle').value + '\n' + $('#nText').value);
+    const box = $('#nLinks');
+    box.hidden = !links.length;
+    box.innerHTML = links.slice(0, 5).map((u) =>
+      `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${ICON.link}<span>${esc(hostOf(u) || u)}</span></a>`).join('');
+  }
+
+  // Aktuellen Editor-Inhalt in die Liste schreiben (legt die Notiz beim ersten Zeichen an).
+  function flushNote() {
+    clearTimeout(noteSaveT);
+    noteSaveT = null;
+    if ($('#noteSheet').hidden) return;
+    const title = $('#nTitle').value;
+    const text = $('#nText').value;
+    let n = editingNoteId ? state.notes.find((x) => x.id === editingNoteId) : null;
+    if (!n && editingNoteId) editingNoteId = null;        // auf dem anderen Gerät gelöscht: neu anlegen
+    const empty = !title.trim() && !text.trim();
+    if (!n) {
+      if (empty) return;
+      const now = Date.now();
+      n = { id: 'n-' + uid(), title: '', text: '', pinned: false, createdAt: now, editedAt: now, updatedAt: now };
+      state.notes.push(n);
+      editingNoteId = n.id;
+    }
+    if (n.title === title && n.text === text) return;
+    n.title = title.slice(0, 200);
+    n.text = text.slice(0, 50000);
+    n.editedAt = Date.now();
+    save();
+    $('#nStatus').textContent = 'Gespeichert';
+  }
+
+  function onNoteInput() {
+    updateNoteLinks();
+    clearTimeout(noteSaveT);
+    noteSaveT = setTimeout(flushNote, 400);
+  }
+  $('#nTitle').addEventListener('input', onNoteInput);
+  $('#nText').addEventListener('input', onNoteInput);
+  $('#nTitle').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#nText').focus(); } });
+
+  function closeNote() {
+    if ($('#noteSheet').hidden) return;
+    flushNote();
+    const n = editingNoteId ? state.notes.find((x) => x.id === editingNoteId) : null;
+    if (n && !n.title.trim() && !n.text.trim()) {     // leer geworden: verwerfen
+      state.notes = state.notes.filter((x) => x !== n);
+      save();
+    }
+    editingNoteId = null;
+    scheduleSync(300);           // Änderungen vom anderen Gerät, die beim Tippen warten mussten
+    $('#noteSheet').hidden = true;
+    document.body.style.overflow = '';
+    document.activeElement && document.activeElement.blur();
+    render();
+  }
+  $('#nDone').addEventListener('click', closeNote);
+  $('#noteSheet').addEventListener('click', (e) => { if (e.target.id === 'noteSheet') closeNote(); });
+  $('#nToTask').addEventListener('click', () => {
+    const { head } = noteParts({ title: $('#nTitle').value, text: $('#nText').value });
+    closeNote();
+    openForm(null, head.slice(0, 120));
+  });
+  // iOS pausiert die App beim Wechsel: vorher speichern.
+  window.addEventListener('pagehide', flushNote);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushNote(); });
+
+  async function confirmDeleteNote(n) {
+    const { head } = noteParts(n);
+    const r = await showDialog({
+      title: 'Notiz löschen?',
+      text: head ? `„${head.length > 60 ? head.slice(0, 60) + '…' : head}“ wird gelöscht.` : 'Die Notiz wird gelöscht.',
+      buttons: [{ label: 'Abbrechen', value: false }, { label: 'Löschen', value: true, style: 'danger' }],
+    });
+    if (!r.value) return;
+    state.notes = state.notes.filter((x) => x !== n);
+    save();
+    render();
+  }
+
+  /* =====================================================================
+     Wunsch-Formular
+     ===================================================================== */
+  const wishForm = { editingId: null, important: false, autoName: '' };
+
+  function syncWishPrio() {
+    $$('#wPrio button').forEach((b) => {
+      const on = (b.dataset.v === 'important') === wishForm.important;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', String(on));
+      b.setAttribute('role', 'radio');
+    });
+  }
+
+  function openWish(w) {
+    closeOpenRow(false);
+    wishForm.editingId = w ? w.id : null;
+    wishForm.important = w ? w.important : false;
+    wishForm.autoName = '';
+    $('#wFormTitle').textContent = w ? 'Wunsch bearbeiten' : 'Neuer Wunsch';
+    $('#wSubmit').textContent = w ? 'Speichern' : 'Hinzufügen';
+    $('#wName').value = w ? w.name : '';
+    $('#wUrl').value = w ? w.url : '';
+    $('#wPrice').value = w && w.price !== null ? w.price.toFixed(2).replace('.', ',') : '';
+    $('#wNote').value = w ? w.note : '';
+    $('#wError').hidden = true;
+    syncWishPrio();
+    $('#wishSheet').hidden = false;
+    document.body.style.overflow = 'hidden';
+    if (!w) $('#wName').focus();
+  }
+  function closeWish() {
+    $('#wishSheet').hidden = true;
+    document.body.style.overflow = '';
+    document.activeElement && document.activeElement.blur();
+    if (pendingRender) safeRender();
+  }
+
+  // Link übernehmen: https ergänzen und, falls leer, den Namen aus der Adresse vorschlagen.
+  function applyWishUrl(raw) {
+    const url = normalizeUrl(raw);
+    if (!url) return false;
+    $('#wUrl').value = url;
+    const name = $('#wName').value.trim();
+    if (!name || name === wishForm.autoName) {
+      wishForm.autoName = hostOf(url);
+      $('#wName').value = wishForm.autoName;
+    }
+    return true;
+  }
+  $('#wUrl').addEventListener('paste', () => setTimeout(() => applyWishUrl($('#wUrl').value), 0));
+  $('#wUrl').addEventListener('blur', () => { if ($('#wUrl').value.trim()) applyWishUrl($('#wUrl').value); });
+  $('#wPaste').addEventListener('click', async () => {
+    $('#wError').hidden = true;
+    let text = '';
+    try { text = await navigator.clipboard.readText(); } catch (e) { text = null; }
+    if (text === null) { wishError('Kein Zugriff auf die Zwischenablage. Halte das Link-Feld gedrückt und wähle „Einfügen“.'); $('#wUrl').focus(); return; }
+    // Ersten Link im Text nehmen, auch ohne "https://" (z. B. "amazon.de/dp/…").
+    const m = String(text).match(URL_RE);
+    const candidates = m ? [m[0]] : String(text).split(/\s+/).map((s) => s.replace(/^[(<"']+|[)>"'.,;:!?]+$/g, ''));
+    if (!candidates.some((c) => c && applyWishUrl(c))) wishError('In der Zwischenablage ist kein Link.');
+  });
+  $('#wPrio').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    wishForm.important = b.dataset.v === 'important';
+    syncWishPrio();
+  });
+  function wishError(msg) { const e = $('#wError'); e.textContent = msg; e.hidden = false; }
+
+  function submitWish() {
+    const name = $('#wName').value.trim();
+    if (!name) { wishError('Gib einen Namen ein.'); $('#wName').focus(); return; }
+    const rawUrl = $('#wUrl').value.trim();
+    const url = rawUrl ? normalizeUrl(rawUrl) : '';
+    if (url === null) { wishError('Der Link ist ungültig.'); $('#wUrl').focus(); return; }
+    const rawPrice = $('#wPrice').value.trim();
+    const price = rawPrice ? parsePrice(rawPrice) : null;
+    if (rawPrice && price === null) { wishError('Gib einen gültigen Preis ein, z. B. 49,99.'); $('#wPrice').focus(); return; }
+    const data = { name: name.slice(0, 200), url, price, note: $('#wNote').value.trim().slice(0, 2000), important: wishForm.important };
+    const w = wishForm.editingId ? state.wishes.find((x) => x.id === wishForm.editingId) : null;
+    if (w) Object.assign(w, data);
+    else state.wishes.push({ id: 'w-' + uid(), ...data, bought: false, boughtAt: null, createdAt: Date.now(), updatedAt: Date.now() });
+    save();
+    closeWish();
+    render();
+  }
+  $('#wishForm').addEventListener('submit', (e) => { e.preventDefault(); submitWish(); });
+  $('#wCancel').addEventListener('click', closeWish);
+  $('#wishSheet').addEventListener('click', (e) => { if (e.target.id === 'wishSheet') closeWish(); });
+
+  async function confirmDeleteWish(w) {
+    const r = await showDialog({
+      title: 'Wunsch löschen?',
+      text: `„${w.name}“ wird gelöscht.`,
+      buttons: [{ label: 'Abbrechen', value: false }, { label: 'Löschen', value: true, style: 'danger' }],
+    });
+    if (!r.value) return;
+    state.wishes = state.wishes.filter((x) => x !== w);
+    save();
+    render();
+  }
+
   async function confirmDelete(t) {
     const r = await showDialog({
       title: 'Aufgabe löschen?',
@@ -979,6 +1391,8 @@
       exportedAt: new Date().toISOString(),
       lastDate: state.lastDate,
       tasks: state.tasks,
+      notes: state.notes,
+      wishes: state.wishes,
       missed: state.missed,
     };
     const json = JSON.stringify(data, null, 2);
@@ -1010,24 +1424,38 @@
     const list = Array.isArray(data) ? data : data && (data.tasks || data.aufgaben);
     const exported = data && typeof data.exportedAt === 'string' ? dateStr(new Date(data.exportedAt)) : null;
     const backupDay = data && isDateStr(data.lastDate) ? data.lastDate : (exported && isDateStr(exported) ? exported : dateStr());
-    const tasks = normalizeTasks(list, backupDay);
-    if (!tasks.length) {
-      await showDialog({ title: 'Import nicht möglich', text: 'In der Datei wurden keine Aufgaben gefunden.', buttons: [{ label: 'OK', value: true, style: 'primary' }] });
+    // Nur Bereiche, die in der Datei stehen (und nicht leer sind), werden ersetzt.
+    const incoming = {
+      tasks: normalizeTasks(list, backupDay),
+      notes: normalizeList(data && data.notes, normalizeNote),
+      wishes: normalizeList(data && data.wishes, normalizeWish),
+    };
+    const parts = [];
+    const n = (k, one, many) => incoming[k].length && parts.push(`${incoming[k].length} ${incoming[k].length === 1 ? one : many}`);
+    n('tasks', 'Aufgabe', 'Aufgaben');
+    n('notes', 'Notiz', 'Notizen');
+    n('wishes', 'Wunsch', 'Wünsche');
+    if (!parts.length) {
+      await showDialog({ title: 'Import nicht möglich', text: 'In der Datei wurden keine Aufgaben, Notizen oder Wünsche gefunden.', buttons: [{ label: 'OK', value: true, style: 'primary' }] });
       return;
     }
+    const names = { tasks: 'Aufgaben', notes: 'Notizen', wishes: 'Wünsche' };
+    const replaced = COLLECTIONS.filter((k) => incoming[k].length);
+    const listText = (arr) => (arr.length > 1 ? `${arr.slice(0, -1).join(', ')} und ${arr[arr.length - 1]}` : arr[0]);
     const r = await showDialog({
       title: 'Backup importieren?',
-      text: `${tasks.length} ${tasks.length === 1 ? 'Aufgabe wird' : 'Aufgaben werden'} geladen. Deine aktuellen Aufgaben werden dabei ersetzt.`,
+      text: `${listText(parts)} ${parts.length === 1 && parts[0].startsWith('1 ') ? 'wird' : 'werden'} geladen. Deine aktuellen ${listText(replaced.map((k) => names[k]))} werden dabei ersetzt.`,
       buttons: [{ label: 'Abbrechen', value: false }, { label: 'Importieren', value: true, style: 'primary' }],
     });
     if (!r.value) return;
-    // Aufgaben, die im Backup fehlen, gelten als gelöscht (auch auf dem anderen Gerät).
+    // Einträge, die im Backup fehlen, gelten als gelöscht (auch auf dem anderen Gerät).
     const now = Date.now();
-    const newIds = new Set(tasks.map((t) => t.id));
-    state.tasks.forEach((t) => { if (!newIds.has(t.id)) state.deleted[t.id] = now; });
-    state.tasks = tasks;
-    tasks.forEach((t) => { delete state.deleted[t.id]; });
-    fpCache.clear();         // alle importierten Aufgaben zählen als neu geändert
+    for (const k of replaced) {
+      const newIds = new Set(incoming[k].map((x) => x.id));
+      state[k].forEach((x) => { if (!newIds.has(x.id)) { state.deleted[x.id] = now; fpCache.delete(x.id); } });
+      state[k] = incoming[k];
+      incoming[k].forEach((x) => { delete state.deleted[x.id]; fpCache.delete(x.id); });   // zählen als neu geändert
+    }
     // Altes Backup: Häkchen, Mengen und Timer auf heute zurücksetzen.
     resetStale();
     purgeOld();
@@ -1153,22 +1581,26 @@
       const id = String(r.id);
       const ts = Number(r.updated_at) || 0;
       if (id === MISSED_ID) { if (mergeMissed(r.data)) changed = true; continue; }
-      const idx = state.tasks.findIndex((t) => t.id === id);
-      const local = idx >= 0 ? state.tasks[idx] : null;
+      if (id === editingNoteId) continue;           // Notiz wird gerade getippt: lokal gewinnt
+      const coll = collOf(id);
+      const list = state[coll];
+      const idx = list.findIndex((t) => t.id === id);
+      const local = idx >= 0 ? list[idx] : null;
       if (r.deleted) {
-        if (local && local.updatedAt <= ts) { state.tasks.splice(idx, 1); fpCache.delete(id); changed = true; }
+        if (local && local.updatedAt <= ts) { list.splice(idx, 1); fpCache.delete(id); changed = true; }
         if (!local || local.updatedAt <= ts) state.deleted[id] = Math.max(state.deleted[id] || 0, ts);
         continue;
       }
       const localTs = local ? local.updatedAt : (state.deleted[id] || -1);
       if (ts <= localTs || !r.data) continue;
-      const t = normalizeTask({ ...r.data, id });
+      const norm = coll === 'notes' ? normalizeNote : coll === 'wishes' ? normalizeWish : normalizeTask;
+      const t = norm({ ...r.data, id });
       if (!t) continue;
       t.updatedAt = ts;
-      if (!t.stateDate) t.stateDate = dateStr();
-      if (local) state.tasks[idx] = t; else state.tasks.push(t);
+      if (coll === 'tasks' && !t.stateDate) t.stateDate = dateStr();
+      if (local) list[idx] = t; else list.push(t);
       delete state.deleted[id];
-      fpCache.set(id, fingerprint(t));
+      fpCache.set(id, fingerprintAny(t));
       changed = true;
     }
     if (changed) { fixRunningTimers(); resetStale(); purgeOld(); }
@@ -1198,7 +1630,7 @@
 
       const owner = session.user_id ? { user_id: session.user_id } : {};
       const push = [];
-      for (const t of state.tasks) {
+      for (const t of allItems()) {
         const r = remote.get(t.id);
         if (!r || r.deleted || Number(r.updated_at) < t.updatedAt) {
           push.push({ ...owner, id: t.id, data: t, deleted: false, updated_at: t.updatedAt });
@@ -1235,7 +1667,7 @@
 
   // Nicht neu zeichnen, während eine Karte offen ist oder ein Formular bearbeitet wird.
   function safeRender() {
-    if (drag || openRowEl || !$('#sheet').hidden || !$('#dialog').hidden) { pendingRender = true; return; }
+    if (drag || openRowEl || anyOverlay()) { pendingRender = true; return; }
     pendingRender = false;
     render();
   }
@@ -1373,7 +1805,7 @@
   document.addEventListener('pointerdown', (e) => {
     unlockAudio();
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (!$('#sheet').hidden || !$('#dialog').hidden) return;
+    if (anyOverlay()) return;
     const card = e.target.closest('.swipe-card');
     // Tippen neben die offene Karte schließt sie wieder (der Tipp löst sonst nichts aus).
     let closedOther = false;
@@ -1467,13 +1899,40 @@
     if (!el) return;
     const act = el.dataset.act;
     const row = el.closest('.row');
-    const t = row ? getTask(row.dataset.id) : null;
+    const kind = row ? row.dataset.kind : null;
+    const t = row && !kind ? getTask(row.dataset.id) : null;
+    const note = kind === 'note' ? state.notes.find((x) => x.id === row.dataset.id) : null;
+    const wish = kind === 'wish' ? state.wishes.find((x) => x.id === row.dataset.id) : null;
+
+    // Notizen und Wünsche
+    if (note || wish) {
+      // Ein Link in der Karte öffnet sich ganz normal, ohne die Notiz zu öffnen.
+      if (e.target.closest('a[href]')) return;
+      switch (act) {
+        case 'open-note': openNote(note); break;
+        case 'pin': note.pinned = !note.pinned; closeRow(row, false); save(); render(); break;
+        case 'edit': openWish(wish); break;
+        case 'delete': closeRow(row); if (note) confirmDeleteNote(note); else confirmDeleteWish(wish); break;
+        case 'wish-toggle':
+          wish.bought = !wish.bought;
+          wish.boughtAt = wish.bought ? Date.now() : null;
+          save(); render(); break;
+        default: break;
+      }
+      return;
+    }
 
     switch (act) {
       case 'tab':
+        if (state.ui.tab === el.dataset.tab) break;
         state.ui.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); break;
       case 'add':
-        openForm(null); break;
+        if (state.ui.tab === 'notes') openNote(null);
+        else if (state.ui.tab === 'wishes') openWish(null);
+        else openForm(null);
+        break;
+      case 'bought-toggle':
+        state.ui.boughtOpen = !state.ui.boughtOpen; save(); renderWishes(); break;
       case 'export':
         exportData(); break;
       case 'import':
@@ -1524,6 +1983,8 @@
     if (e.key !== 'Escape') return;
     if (!$('#dialog').hidden) finishDialog(null);
     else if (!$('#sheet').hidden) closeForm();
+    else if (!$('#noteSheet').hidden) closeNote();
+    else if (!$('#wishSheet').hidden) closeWish();
     else closeOpenRow();
   });
 
@@ -1545,6 +2006,7 @@
   setInterval(() => { if (!document.hidden) syncIfStale(25000); }, 30000);
   if (session) runSync();
   window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) { state = load(); rememberAll(); safeRender(); } });
+  $('#noteSearch').addEventListener('input', () => { closeOpenRow(false); renderNotes(); });
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('service-worker.js').catch(() => {}); });

@@ -26,9 +26,11 @@
       <h1 id="date"></h1>
       <nav class="tabs" role="tablist">
         <button type="button" role="tab" class="tab" data-act="tab" data-tab="today">Heute</button>
-        <button type="button" role="tab" class="tab" data-act="tab" data-tab="all">Alle Aufgaben</button>
+        <button type="button" role="tab" class="tab" data-act="tab" data-tab="all">Aufgaben</button>
+        <button type="button" role="tab" class="tab" data-act="tab" data-tab="notes">Notizen</button>
+        <button type="button" role="tab" class="tab" data-act="tab" data-tab="wishes">Wünsche</button>
       </nav>
-      <div class="progress">
+      <div class="progress" id="progress">
         <div class="progress-bar"><div id="progressFill"></div></div>
         <div class="progress-text">
           <span id="progressText"></span>
@@ -48,6 +50,25 @@
       </section>
 
       <section id="viewAll" hidden></section>
+
+      <section id="viewNotes" hidden>
+        <input id="noteSearch" type="search" class="search" placeholder="Notizen durchsuchen" aria-label="Notizen durchsuchen" autocomplete="off" enterkeyhint="search">
+        <div id="noteList" class="list"></div>
+        <div id="noteEmpty" class="empty" hidden>
+          <p>Noch keine Notizen.</p>
+          <button type="button" class="btn primary" data-act="add">Notiz anlegen</button>
+        </div>
+      </section>
+
+      <section id="viewWishes" hidden>
+        <p id="wishSum" class="wish-sum"></p>
+        <div id="wishList" class="list"></div>
+        <div id="wishBought"></div>
+        <div id="wishEmpty" class="empty" hidden>
+          <p>Noch keine Wünsche.</p>
+          <button type="button" class="btn primary" data-act="add">Wunsch hinzufügen</button>
+        </div>
+      </section>
 
       <section class="backup sync">
         <h2>Synchronisierung</h2>
@@ -128,6 +149,51 @@
       <div class="form-actions">
         <button type="button" class="btn ghost" id="fCancel">Abbrechen</button>
         <button type="submit" class="btn primary" id="fSubmit">Hinzufügen</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Notiz-Editor: speichert beim Tippen -->
+  <div id="noteSheet" class="overlay" hidden>
+    <div class="panel note-panel" role="dialog" aria-modal="true" aria-label="Notiz">
+      <input id="nTitle" type="text" class="note-title-input" placeholder="Titel (optional)" maxlength="200" aria-label="Titel">
+      <textarea id="nText" class="note-textarea" placeholder="Gedanken, Ideen, Notizen …" aria-label="Notiz"></textarea>
+      <div id="nLinks" class="note-links" hidden></div>
+      <p id="nStatus" class="note-status"></p>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" id="nToTask">Als Aufgabe anlegen</button>
+        <button type="button" class="btn primary" id="nDone">Fertig</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wunsch hinzufügen / bearbeiten -->
+  <div id="wishSheet" class="overlay" hidden>
+    <form id="wishForm" class="panel" novalidate autocomplete="off">
+      <h2 id="wFormTitle" class="panel-title">Neuer Wunsch</h2>
+      <input id="wName" type="text" placeholder="Was möchtest du kaufen?" maxlength="200" aria-label="Name">
+      <label class="field">
+        <span>Link</span>
+        <span class="with-btn">
+          <input id="wUrl" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://…">
+          <button type="button" class="btn ghost" id="wPaste">Einfügen</button>
+        </span>
+      </label>
+      <div class="grid2">
+        <label class="field"><span>Preis (€)</span><input id="wPrice" type="text" inputmode="decimal" placeholder="z. B. 49,99"></label>
+        <div class="field">
+          <span>Priorität</span>
+          <div class="seg seg-tight" id="wPrio" role="radiogroup" aria-label="Priorität">
+            <button type="button" data-v="normal">Normal</button>
+            <button type="button" data-v="important">Wichtig</button>
+          </div>
+        </div>
+      </div>
+      <label class="field"><span>Notiz</span><textarea id="wNote" rows="2" maxlength="2000" placeholder="Größe, Farbe, Gedanken …"></textarea></label>
+      <p id="wError" class="form-error" hidden></p>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" id="wCancel">Abbrechen</button>
+        <button type="submit" class="btn primary" id="wSubmit">Hinzufügen</button>
       </div>
     </form>
   </div>
