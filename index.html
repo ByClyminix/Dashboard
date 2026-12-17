@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Aufgaben</title>
+  <meta name="description" content="Ruhiges Dashboard für tägliche, wöchentliche und einmalige Aufgaben.">
+
+  <!-- iOS / PWA -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Aufgaben">
+  <meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <h1 id="date"></h1>
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" class="tab" data-act="tab" data-tab="today">Heute</button>
+        <button type="button" role="tab" class="tab" data-act="tab" data-tab="all">Alle Aufgaben</button>
+      </nav>
+      <div class="progress">
+        <div class="progress-bar"><div id="progressFill"></div></div>
+        <div class="progress-text">
+          <span id="progressText"></span>
+          <span id="timeText"></span>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section id="viewToday">
+        <div id="missed"></div>
+        <div id="todayList" class="list"></div>
+        <div id="empty" class="empty" hidden>
+          <p>Heute ist nichts offen.</p>
+          <button type="button" class="btn primary" data-act="add">Aufgabe hinzufügen</button>
+        </div>
+      </section>
+
+      <section id="viewAll" hidden></section>
+
+      <section class="backup">
+        <h2>Datensicherung</h2>
+        <div class="backup-btns">
+          <button type="button" class="btn ghost" data-act="export">Exportieren</button>
+          <button type="button" class="btn ghost" data-act="import">Importieren</button>
+        </div>
+        <p>Deine Aufgaben liegen nur auf diesem Gerät. iOS löscht Website-Daten, wenn du die App längere Zeit nicht nutzt. Sichere sie deshalb regelmäßig mit „Exportieren“. So überträgst du sie auch zwischen PC und iPhone.</p>
+        <p>Der Ton bei erreichter Mindestzeit ertönt nur zuverlässig, solange die App geöffnet ist. Benachrichtigungen im Hintergrund bräuchten einen Server und sind nicht eingebaut.</p>
+        <p>Tipp: Wische eine Karte nach links, um sie zu bearbeiten oder zu löschen. Am PC geht das auch mit einem Rechtsklick.</p>
+      </section>
+    </main>
+  </div>
+
+  <button type="button" id="fab" class="fab" data-act="add" aria-label="Aufgabe hinzufügen">
+    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+  </button>
+
+  <!-- Hinzufügen / Bearbeiten -->
+  <div id="sheet" class="overlay" hidden>
+    <form id="taskForm" class="panel" novalidate autocomplete="off">
+      <h2 id="formTitle" class="panel-title">Neue Aufgabe</h2>
+      <input id="fTitle" type="text" placeholder="Was steht an?" maxlength="200" enterkeyhint="done" aria-label="Aufgabe">
+
+      <div class="seg" id="fType" role="radiogroup" aria-label="Aufgabentyp">
+        <button type="button" data-v="daily">Täglich</button>
+        <button type="button" data-v="weekly">Wöchentlich</button>
+        <button type="button" data-v="once">Einmalig</button>
+      </div>
+
+      <div id="fDaysWrap" class="days" hidden>
+        <button type="button" class="day" data-d="1">Mo</button>
+        <button type="button" class="day" data-d="2">Di</button>
+        <button type="button" class="day" data-d="3">Mi</button>
+        <button type="button" class="day" data-d="4">Do</button>
+        <button type="button" class="day" data-d="5">Fr</button>
+        <button type="button" class="day" data-d="6">Sa</button>
+        <button type="button" class="day" data-d="0">So</button>
+      </div>
+
+      <label id="fDateWrap" class="field" hidden>
+        <span>Datum</span>
+        <input id="fDate" type="date">
+      </label>
+
+      <div class="seg" id="fGoal" role="radiogroup" aria-label="Art des Ziels">
+        <button type="button" data-v="check">Abhaken</button>
+        <button type="button" data-v="amount">Menge</button>
+      </div>
+
+      <div id="fAmountWrap" class="grid3" hidden>
+        <label class="field"><span>Zielmenge</span><input id="fTarget" type="text" inputmode="decimal" placeholder="30"></label>
+        <label class="field"><span>Einheit</span><input id="fUnit" type="text" maxlength="20" placeholder="L"></label>
+        <label class="field"><span>Schrittgröße</span><input id="fStep" type="text" inputmode="decimal" placeholder="1"></label>
+      </div>
+
+      <button type="button" id="fTimeToggle" class="disclosure" aria-expanded="false">
+        <span id="fTimeLabel">Zeit und Frist</span>
+        <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <div id="fTimeWrap" class="grid2" hidden>
+        <label class="field"><span>Mindestzeit (Min)</span><input id="fMin" type="number" inputmode="numeric" min="1" step="1" placeholder="z. B. 25"></label>
+        <label class="field"><span>Frist (Uhrzeit)</span>
+          <span class="with-clear">
+            <input id="fDeadline" type="time">
+            <button type="button" id="fDeadlineClear" class="clear" aria-label="Frist entfernen">×</button>
+          </span>
+        </label>
+      </div>
+
+      <p id="fError" class="form-error" hidden></p>
+
+      <div class="form-actions">
+        <button type="button" class="btn ghost" id="fCancel">Abbrechen</button>
+        <button type="submit" class="btn primary" id="fSubmit">Hinzufügen</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Bestätigungen und Mengen-Eingabe -->
+  <div id="dialog" class="overlay center" hidden>
+    <div class="panel small" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+      <h2 id="dlgTitle" class="panel-title"></h2>
+      <p id="dlgText" class="dlg-text"></p>
+      <input id="dlgInput" type="text" inputmode="decimal" hidden>
+      <div id="dlgBtns" class="form-actions"></div>
+    </div>
+  </div>
+
+  <input type="file" id="importFile" accept="application/json,.json" hidden>
+  <script src="app.js"></script>
+</body>
+</html>
