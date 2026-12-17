@@ -208,6 +208,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .backup h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
 .backup-btns { display: flex; gap: 8px; }
 .backup p { font-size: 13px; color: var(--muted); margin-top: 10px; line-height: 1.5; }
+.sync-form input + input { margin-top: 8px; }
+.sync-form .backup-btns { margin-top: 10px; }
+.sync-form .form-error { margin-top: 8px; color: var(--danger); }
+.sync .sync-info { color: var(--accent); font-weight: 600; }
+.sync .sync-status { margin: 0 0 4px; font-size: 14px; color: var(--text); }
+.sync .sync-status.is-ok { color: var(--ok); }
+.sync .sync-status.is-offline { color: var(--warn); }
+.sync .sync-status.is-error { color: var(--danger); }
+.btn:disabled { opacity: .5; }
 
 /* ===== Buttons ===== */
 .btn { min-height: 48px; padding: 0 20px; border-radius: 12px; font-weight: 600; font-size: 16px; }
@@ -251,7 +260,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 @keyframes fade { from { opacity: 0; } }
 @keyframes drop { from { opacity: 0; transform: translateY(-14px); } }
 
-input[type="text"], input[type="date"], input[type="time"], input[type="number"] {
+input[type="text"], input[type="date"], input[type="time"], input[type="number"], input[type="email"], input[type="password"] {
   display: block; width: 100%; min-height: 48px;
   font-family: inherit; font-size: 17px; color: var(--text);
   padding: 10px 14px; border-radius: 12px;

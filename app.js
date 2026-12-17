@@ -30,6 +30,25 @@
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+  /* Synchronisierung: Grundwerte (die Logik steht weiter unten) */
+  const SYNC_SESSION_KEY = 'aufgaben-sync-session';
+  const SYNC_LAST_KEY = 'aufgaben-sync-last';
+  const SYNC_TABLE = 'aufgaben';
+  const MISSED_ID = '__missed__';
+  function readJSON(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function readSyncConfig() {
+    let c = window.AUFGABEN_SYNC || {};
+    const o = readJSON('aufgaben-sync-config');      // nur für Tests
+    if (o && o.url && o.key) c = o;
+    const url = String(c.url || '').trim().replace(/\/+$/, '');
+    const key = String(c.key || '').trim();
+    return /^https?:\/\//.test(url) && key ? { url, key } : null;
+  }
+  const syncCfg = readSyncConfig();
+  let session = syncCfg ? readJSON(SYNC_SESSION_KEY) : null;
+  const sync = { running: false, again: false, timer: null, status: 'idle', message: '', lastTry: 0, lastAt: Number(localStorage.getItem(SYNC_LAST_KEY)) || null };
+  let pendingRender = false;
+
   /* ---------- Datum ---------- */
   const pad = (n) => String(n).padStart(2, '0');
   const dateStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -84,6 +103,7 @@
       version: DATA_VERSION,
       lastDate: dateStr(),
       tasks: [],
+      deleted: {},                       // Löschmarken für den Abgleich: id -> Zeitpunkt
       missed: { date: null, items: [] },
       ui: { tab: 'today', missedOpen: true, groups: { daily: true, weekly: true, once: true } },
     };
@@ -137,9 +157,11 @@
       done: !!(raw.done ?? raw.completed ?? raw.checked ?? raw.erledigt),
       doneDate: isDateStr(raw.doneDate) ? raw.doneDate : null,
       createdAt: parseNum(raw.createdAt) || Date.now(),
+      updatedAt: parseNum(raw.updatedAt) || parseNum(raw.createdAt) || Date.now(),
+      stateDate: isDateStr(raw.stateDate) ? raw.stateDate : null,   // Tag, zu dem Haken/Menge/Timer gehören
       timer: {
         elapsed: Math.max(0, elapsed),
-        startedAt: startedAt && startedAt <= Date.now() ? startedAt : null,
+        startedAt: startedAt ? Math.min(startedAt, Date.now()) : null,
         goalReached: !!tr.goalReached,
         dayStart: Math.max(0, parseNum(tr.dayStart) ?? 0),
       },
@@ -151,13 +173,14 @@
     return task;
   }
 
-  function normalizeTasks(list) {
+  function normalizeTasks(list, stateDate) {
     const seen = new Set();
     let running = false;
     const out = [];
     for (const raw of Array.isArray(list) ? list : []) {
       const t = normalizeTask(raw);
       if (!t) continue;
+      if (!t.stateDate) t.stateDate = stateDate || dateStr();
       if (seen.has(t.id)) t.id = uid();
       seen.add(t.id);
       if (t.timer.startedAt) {            // immer nur ein laufender Timer
@@ -193,8 +216,11 @@
     if (Array.isArray(s)) s = { tasks: s };          // sehr alte Form: nur eine Liste
     if (s && typeof s === 'object') {
       st.lastDate = isDateStr(s.lastDate) ? s.lastDate : isDateStr(s.date) ? s.date : dateStr();
-      st.tasks = normalizeTasks(s.tasks ?? s.aufgaben);
+      st.tasks = normalizeTasks(s.tasks ?? s.aufgaben, st.lastDate);
       st.missed = normalizeMissed(s.missed);
+      if (s.deleted && typeof s.deleted === 'object') {
+        for (const [id, ts] of Object.entries(s.deleted)) if (Number(ts) > 0) st.deleted[id] = Number(ts);
+      }
       if (s.ui && typeof s.ui === 'object') {
         st.ui.tab = s.ui.tab === 'all' ? 'all' : 'today';
         st.ui.missedOpen = s.ui.missedOpen !== false;
@@ -204,10 +230,41 @@
     return st;
   }
 
+  /* Jede echte Änderung an einer Aufgabe bekommt automatisch einen neuen
+     Zeitstempel (updatedAt). Daran erkennt der Abgleich, welche Version neuer ist.
+     Der Reset um Mitternacht zählt nicht als Änderung. */
+  const fpCache = new Map();
+  function fingerprint(t) {
+    const { updatedAt, stateDate, timer, ...rest } = t;
+    return JSON.stringify([rest, timer.elapsed, timer.startedAt]);
+  }
+  function rememberAll() {
+    fpCache.clear();
+    state.tasks.forEach((t) => fpCache.set(t.id, fingerprint(t)));
+  }
+
   let state = load();
+  rememberAll();
   function save() {
+    const now = Date.now();
+    let changed = false;
+    const ids = new Set();
+    for (const t of state.tasks) {
+      ids.add(t.id);
+      if (state.deleted[t.id]) delete state.deleted[t.id];
+      const fp = fingerprint(t);
+      if (fpCache.get(t.id) !== fp) {
+        t.updatedAt = Math.max(now, (t.updatedAt || 0) + 1);
+        fpCache.set(t.id, fp);
+        changed = true;
+      }
+    }
+    for (const id of [...fpCache.keys()]) {
+      if (!ids.has(id)) { fpCache.delete(id); state.deleted[id] = now; changed = true; }
+    }
     state.version = DATA_VERSION;
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* Speicher voll */ }
+    if (changed) scheduleSync();
   }
   save();
 
@@ -272,10 +329,10 @@
     const items = [];
 
     if (prev < today) {
-      // War die App gestern offen, stimmt der gespeicherte Stand für gestern.
-      // Wurde sie gestern gar nicht geöffnet, blieb alles von gestern offen.
-      const stateIsYesterday = prev === yesterday;
+      // Gehört der gespeicherte Stand zu gestern, zählt er. Sonst wurde die
+      // Aufgabe gestern nicht angefasst und blieb offen.
       for (const t of state.tasks) {
+        const stateIsYesterday = t.stateDate === yesterday;
         const createdDay = dateStr(new Date(t.createdAt));
         let open = false, remaining = null;
         if (t.type === 'once') {
@@ -305,20 +362,36 @@
         if (!isDone(t)) {
           t.timer.dayStart = t.timer.elapsed + (t.timer.startedAt ? Math.max(0, midnight - t.timer.startedAt) : 0);
         }
-        continue;
       }
-      // Täglich und wöchentlich: Haken, Menge, Timer und gemessene Zeit zurücksetzen.
+    }
+    resetStale(today);
+    purgeOld(today);
+
+    state.lastDate = today;
+    save();
+    scheduleSync();
+    return true;
+  }
+
+  /* Täglich und wöchentlich: Haken, Menge, Timer und gemessene Zeit gehören immer
+     zu einem Tag (stateDate). Ist das nicht heute, wird zurückgesetzt. Das gilt auch
+     für Daten, die gerade vom anderen Gerät kamen. Kein neuer Zeitstempel. */
+  function resetStale(today = dateStr()) {
+    for (const t of state.tasks) {
+      if (t.type === 'once' || t.stateDate === today) continue;
+      const remember = fpCache.get(t.id) === fingerprint(t);
       t.done = false;
       t.doneDate = null;
       if (t.goal === 'amount') t.amount = 0;
       resetTimer(t);
+      t.stateDate = today;
+      if (remember) fpCache.set(t.id, fingerprint(t));
     }
-    // Erledigte einmalige Aufgaben nach 7 Tagen löschen.
-    state.tasks = state.tasks.filter((t) => !(t.type === 'once' && isDone(t) && t.doneDate && daysBetween(t.doneDate, today) >= 7));
+  }
 
-    state.lastDate = today;
-    save();
-    return true;
+  // Erledigte einmalige Aufgaben nach 7 Tagen löschen.
+  function purgeOld(today = dateStr()) {
+    state.tasks = state.tasks.filter((t) => !(t.type === 'once' && isDone(t) && t.doneDate && daysBetween(t.doneDate, today) >= 7));
   }
 
   function visibleMissed() {
@@ -562,7 +635,8 @@
 
   /* ---------- Tick: nur Anzeigen aktualisieren, nichts hochzählen ---------- */
   function tick() {
-    if (checkDayChange()) { render(); return; }
+    if (checkDayChange()) { safeRender(); return; }
+    if (pendingRender) { safeRender(); if (!pendingRender) return; }
     checkGoals();
     renderTime();
     if (state.ui.tab !== 'today') return;
@@ -757,7 +831,7 @@
       state.tasks.push(normalizeTask({
         id: uid(), title, type: form.type, weekdays: [...form.days], date,
         goal: form.goal, target, unit, step, amount: 0,
-        minMinutes, deadline, createdAt: Date.now(),
+        minMinutes, deadline, createdAt: Date.now(), stateDate: today,
       }));
     }
     save();
@@ -874,11 +948,13 @@
       minMinutes: item.minMinutes,
       deadline: item.deadline,
       createdAt: Date.now(),
+      stateDate: dateStr(),
     }));
     // Eine einmalige Aufgabe wird durch die Kopie ersetzt, sonst stünde sie doppelt in der Liste.
     if (item.type === 'once' && orig && !isDone(orig)) state.tasks = state.tasks.filter((t) => t !== orig);
     state.missed.items = state.missed.items.filter((i) => i !== item);
     save();
+    scheduleSync();
     render();
   }
   function ignoreMissed(mid) {
@@ -890,6 +966,7 @@
     }
     state.missed.items = state.missed.items.filter((i) => i !== item);
     save();
+    scheduleSync();
     render();
   }
 
@@ -930,7 +1007,9 @@
     let data;
     try { data = JSON.parse(await file.text()); } catch (e) { data = null; }
     const list = Array.isArray(data) ? data : data && (data.tasks || data.aufgaben);
-    const tasks = normalizeTasks(list);
+    const exported = data && typeof data.exportedAt === 'string' ? dateStr(new Date(data.exportedAt)) : null;
+    const backupDay = data && isDateStr(data.lastDate) ? data.lastDate : (exported && isDateStr(exported) ? exported : dateStr());
+    const tasks = normalizeTasks(list, backupDay);
     if (!tasks.length) {
       await showDialog({ title: 'Import nicht möglich', text: 'In der Datei wurden keine Aufgaben gefunden.', buttons: [{ label: 'OK', value: true, style: 'primary' }] });
       return;
@@ -941,13 +1020,16 @@
       buttons: [{ label: 'Abbrechen', value: false }, { label: 'Importieren', value: true, style: 'primary' }],
     });
     if (!r.value) return;
+    // Aufgaben, die im Backup fehlen, gelten als gelöscht (auch auf dem anderen Gerät).
+    const now = Date.now();
+    const newIds = new Set(tasks.map((t) => t.id));
+    state.tasks.forEach((t) => { if (!newIds.has(t.id)) state.deleted[t.id] = now; });
     state.tasks = tasks;
-    const exported = data && typeof data.exportedAt === 'string' ? dateStr(new Date(data.exportedAt)) : null;
-    state.lastDate = data && isDateStr(data.lastDate) ? data.lastDate : (exported && isDateStr(exported) ? exported : dateStr());
-    state.missed = normalizeMissed(data && data.missed);
+    tasks.forEach((t) => { delete state.deleted[t.id]; });
+    fpCache.clear();         // alle importierten Aufgaben zählen als neu geändert
     // Altes Backup: Häkchen, Mengen und Timer auf heute zurücksetzen.
-    // Ein "Gestern verpasst" aus einem alten Backup wäre irreführend, daher leer.
-    if (checkDayChange()) state.missed = { date: dateStr(), items: [] };
+    resetStale();
+    purgeOld();
     save();
     render();
   }
@@ -955,6 +1037,306 @@
     const f = e.target.files && e.target.files[0];
     e.target.value = '';
     if (f) importFile(f);
+  });
+
+  /* =====================================================================
+     Synchronisierung über Supabase (direkt per fetch, ohne Bibliothek)
+     Jede Aufgabe ist eine Zeile. Bei Konflikten gewinnt die neuere Änderung.
+     Offline arbeitet die App normal weiter und gleicht später ab.
+     ===================================================================== */
+  function setSession(d, fallback = {}) {
+    if (!d || !d.access_token) throw new Error('Anmeldung fehlgeschlagen.');
+    const user = d.user || {};
+    session = {
+      access_token: d.access_token,
+      refresh_token: d.refresh_token,
+      expires_at: d.expires_at ? d.expires_at * 1000 : Date.now() + (d.expires_in || 3600) * 1000,
+      email: user.email || fallback.email || '',
+      user_id: user.id || fallback.user_id || '',
+    };
+    localStorage.setItem(SYNC_SESSION_KEY, JSON.stringify(session));
+  }
+  function clearSession() { session = null; localStorage.removeItem(SYNC_SESSION_KEY); }
+
+  const AUTH_MSG = {
+    invalid_credentials: 'E-Mail oder Passwort stimmt nicht.',
+    invalid_grant: 'E-Mail oder Passwort stimmt nicht.',
+    email_not_confirmed: 'Bitte bestätige zuerst den Link in der E-Mail von Supabase.',
+    user_already_exists: 'Für diese E-Mail gibt es schon ein Konto. Bitte melde dich an.',
+    weak_password: 'Das Passwort ist zu schwach (mindestens 6 Zeichen).',
+    signup_disabled: 'Neue Konten sind in Supabase abgeschaltet.',
+    over_email_send_rate_limit: 'Zu viele Versuche. Bitte warte ein paar Minuten.',
+    over_request_rate_limit: 'Zu viele Versuche. Bitte warte ein paar Minuten.',
+  };
+  function authError(d, status) {
+    const code = d && (d.error_code || d.code || d.error);
+    const msg = (d && (d.msg || d.error_description || d.message)) || '';
+    let text = AUTH_MSG[code];
+    if (!text && /already registered/i.test(msg)) text = AUTH_MSG.user_already_exists;
+    if (!text && /invalid login/i.test(msg)) text = AUTH_MSG.invalid_credentials;
+    if (!text && /not confirmed/i.test(msg)) text = AUTH_MSG.email_not_confirmed;
+    const e = new Error(text || msg || `Serverfehler ${status}`);
+    e.status = status;
+    return e;
+  }
+
+  async function authPost(path, body, token) {
+    const headers = { apikey: syncCfg.key, 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${syncCfg.url}/auth/v1/${path}`, { method: 'POST', headers, body: JSON.stringify(body || {}) });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) throw authError(data, res.status);
+    return data;
+  }
+
+  async function refreshSession() {
+    try {
+      const d = await authPost('token?grant_type=refresh_token', { refresh_token: session.refresh_token });
+      setSession(d, session);
+    } catch (e) {
+      if (e.status >= 400 && e.status < 500) {
+        clearSession();
+        renderSync();
+        throw new Error('Bitte melde dich erneut an.');
+      }
+      throw e;
+    }
+  }
+
+  async function db(method, query, body, retried) {
+    if (!session) throw new Error('Nicht angemeldet.');
+    if (Date.now() > session.expires_at - 60000) await refreshSession();
+    const headers = { apikey: syncCfg.key, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' };
+    if (method === 'POST') headers.Prefer = 'resolution=merge-duplicates,return=minimal';
+    const res = await fetch(`${syncCfg.url}/rest/v1/${SYNC_TABLE}${query}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    if (res.status === 401 && !retried) { await refreshSession(); return db(method, query, body, true); }
+    if (!res.ok) {
+      let d = null;
+      try { d = await res.json(); } catch (e) { d = null; }
+      const code = d && d.code;
+      if (res.status === 404 || code === '42P01' || code === 'PGRST205') {
+        throw new Error('Die Tabelle „aufgaben“ fehlt. Bitte führe das SQL aus der Anleitung aus.');
+      }
+      throw new Error((d && (d.message || d.msg)) || `Serverfehler ${res.status}`);
+    }
+    return method === 'GET' ? res.json() : null;
+  }
+
+  function fixRunningTimers() {
+    const running = state.tasks.filter((t) => t.timer.startedAt);
+    if (running.length < 2) return;
+    running.sort((a, b) => b.timer.startedAt - a.timer.startedAt);
+    running.slice(1).forEach(pauseTimer);       // der zuletzt gestartete läuft weiter
+  }
+
+  const idSet = (items) => (items || []).map((i) => String(i.taskId)).sort().join('|');
+
+  // "Gestern verpasst": gleicher Tag -> nur was auf beiden Geräten noch offen ist.
+  function mergeMissed(data) {
+    if (!data || !isDateStr(data.date)) return false;
+    const m = state.missed;
+    if (!m.date || data.date > m.date) { state.missed = normalizeMissed(data); return true; }
+    if (data.date === m.date) {
+      const ids = new Set((data.items || []).map((i) => String(i.taskId)));
+      const before = m.items.length;
+      m.items = m.items.filter((i) => ids.has(i.taskId));
+      return m.items.length !== before;
+    }
+    return false;
+  }
+
+  function mergeRemote(rows) {
+    let changed = false;
+    for (const r of rows) {
+      const id = String(r.id);
+      const ts = Number(r.updated_at) || 0;
+      if (id === MISSED_ID) { if (mergeMissed(r.data)) changed = true; continue; }
+      const idx = state.tasks.findIndex((t) => t.id === id);
+      const local = idx >= 0 ? state.tasks[idx] : null;
+      if (r.deleted) {
+        if (local && local.updatedAt <= ts) { state.tasks.splice(idx, 1); fpCache.delete(id); changed = true; }
+        if (!local || local.updatedAt <= ts) state.deleted[id] = Math.max(state.deleted[id] || 0, ts);
+        continue;
+      }
+      const localTs = local ? local.updatedAt : (state.deleted[id] || -1);
+      if (ts <= localTs || !r.data) continue;
+      const t = normalizeTask({ ...r.data, id });
+      if (!t) continue;
+      t.updatedAt = ts;
+      if (!t.stateDate) t.stateDate = dateStr();
+      if (local) state.tasks[idx] = t; else state.tasks.push(t);
+      delete state.deleted[id];
+      fpCache.set(id, fingerprint(t));
+      changed = true;
+    }
+    if (changed) { fixRunningTimers(); resetStale(); purgeOld(); }
+    return changed;
+  }
+
+  function scheduleSync(delay = 1200) {
+    if (!syncCfg || !session) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(runSync, delay);
+  }
+
+  async function runSync() {
+    if (!syncCfg || !session) return;
+    if (sync.running) { sync.again = true; return; }
+    clearTimeout(sync.timer);
+    sync.timer = null;
+    if (navigator.onLine === false) { setSyncStatus('offline'); return; }
+    sync.running = true;
+    sync.lastTry = Date.now();
+    setSyncStatus('busy');
+    try {
+      const rows = await db('GET', '?select=id,data,deleted,updated_at');
+      const remote = new Map(rows.map((r) => [String(r.id), r]));
+      const changed = mergeRemote(rows);
+      if (changed) save();
+
+      const owner = session.user_id ? { user_id: session.user_id } : {};
+      const push = [];
+      for (const t of state.tasks) {
+        const r = remote.get(t.id);
+        if (!r || r.deleted || Number(r.updated_at) < t.updatedAt) {
+          push.push({ ...owner, id: t.id, data: t, deleted: false, updated_at: t.updatedAt });
+        }
+      }
+      for (const [id, ts] of Object.entries(state.deleted)) {
+        const r = remote.get(id);
+        if (!r || (!r.deleted && Number(r.updated_at) <= ts) || (r.deleted && Number(r.updated_at) < ts)) {
+          push.push({ ...owner, id, data: null, deleted: true, updated_at: ts });
+        }
+      }
+      const m = state.missed;
+      const rm = remote.get(MISSED_ID);
+      if (m.date && (!rm || !rm.data || rm.data.date !== m.date || idSet(rm.data.items) !== idSet(m.items))) {
+        push.push({ ...owner, id: MISSED_ID, data: { date: m.date, items: m.items }, deleted: false, updated_at: Date.now() });
+      }
+      if (push.length) await db('POST', '?on_conflict=user_id,id', push);
+
+      const cutoff = Date.now() - 60 * 864e5;      // alte Löschmarken aufräumen
+      for (const [id, ts] of Object.entries(state.deleted)) if (ts < cutoff) delete state.deleted[id];
+      save();
+      sync.lastAt = Date.now();
+      localStorage.setItem(SYNC_LAST_KEY, String(sync.lastAt));
+      setSyncStatus('ok');
+      if (changed) safeRender();
+    } catch (e) {
+      const offline = navigator.onLine === false || e instanceof TypeError;
+      setSyncStatus(session ? (offline ? 'offline' : 'error') : 'idle', e.message);
+    } finally {
+      sync.running = false;
+      if (sync.again) { sync.again = false; scheduleSync(300); }
+    }
+  }
+
+  // Nicht neu zeichnen, während eine Karte offen ist oder ein Formular bearbeitet wird.
+  function safeRender() {
+    if (drag || openRowEl || !$('#sheet').hidden || !$('#dialog').hidden) { pendingRender = true; return; }
+    pendingRender = false;
+    render();
+  }
+
+  function syncStatusText() {
+    switch (sync.status) {
+      case 'busy': return 'Synchronisiere …';
+      case 'offline': return 'Offline. Änderungen werden später übertragen.';
+      case 'error': return `Fehler: ${sync.message}`;
+      default:
+        return sync.lastAt
+          ? `Synchronisiert um ${new Date(sync.lastAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr`
+          : 'Noch nicht synchronisiert.';
+    }
+  }
+  function setSyncStatus(status, message = '') {
+    sync.status = status;
+    sync.message = message;
+    const el = $('#syncStatus');
+    if (!el) return;
+    el.textContent = syncStatusText();
+    el.className = `sync-status is-${status}`;
+  }
+
+  function renderSync() {
+    const box = $('#syncContent');
+    if (!syncCfg) {
+      box.innerHTML = '<p>Noch nicht eingerichtet. Wie das geht, steht in der Anleitung im Abschnitt „Synchronisierung“.</p>';
+      return;
+    }
+    if (!session) {
+      box.innerHTML = `<form id="syncForm" class="sync-form" novalidate>
+          <input type="email" id="syncEmail" autocomplete="username" inputmode="email" autocapitalize="off" placeholder="E-Mail" aria-label="E-Mail">
+          <input type="password" id="syncPass" autocomplete="current-password" placeholder="Passwort (mind. 6 Zeichen)" aria-label="Passwort">
+          <p id="syncErr" class="form-error" hidden></p>
+          <p id="syncInfo" class="sync-info" hidden></p>
+          <div class="backup-btns">
+            <button type="submit" class="btn primary">Anmelden</button>
+            <button type="button" class="btn ghost" data-act="sync-signup">Konto erstellen</button>
+          </div>
+        </form>
+        <p>Melde dich auf PC und iPhone mit demselben Konto an. Deine Aufgaben werden dann automatisch abgeglichen.</p>`;
+      return;
+    }
+    box.innerHTML = `<p id="syncStatus" class="sync-status"></p>
+      <p>Angemeldet als ${esc(session.email || 'unbekannt')}</p>
+      <div class="backup-btns">
+        <button type="button" class="btn ghost" data-act="sync-now">Jetzt synchronisieren</button>
+        <button type="button" class="btn ghost" data-act="sync-logout">Abmelden</button>
+      </div>`;
+    setSyncStatus(sync.status, sync.message);
+  }
+
+  async function syncAuth(mode) {
+    const email = $('#syncEmail').value.trim();
+    const pass = $('#syncPass').value;
+    const err = $('#syncErr');
+    const info = $('#syncInfo');
+    const fail = (m) => { err.textContent = m; err.hidden = false; info.hidden = true; };
+    if (!/^\S+@\S+\.\S+$/.test(email)) return fail('Bitte gib eine gültige E-Mail ein.');
+    if (pass.length < 6) return fail('Das Passwort braucht mindestens 6 Zeichen.');
+    err.hidden = true;
+    const btns = $$('#syncForm button');
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      if (mode === 'signup') {
+        const d = await authPost('signup', { email, password: pass });
+        if (!d || !d.access_token) {
+          info.textContent = 'Fast geschafft: Öffne den Bestätigungslink in der E-Mail von Supabase und melde dich danach hier an.';
+          info.hidden = false;
+          return;
+        }
+        setSession(d, { email });
+      } else {
+        setSession(await authPost('token?grant_type=password', { email, password: pass }), { email });
+      }
+      sync.status = 'idle';
+      renderSync();
+      runSync();
+    } catch (e) {
+      fail(e instanceof TypeError ? 'Keine Verbindung zum Server.' : e.message);
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  async function syncLogout() {
+    const r = await showDialog({
+      title: 'Abmelden?',
+      text: 'Deine Aufgaben bleiben auf diesem Gerät. Der Abgleich pausiert, bis du dich wieder anmeldest.',
+      buttons: [{ label: 'Abbrechen', value: false }, { label: 'Abmelden', value: true, style: 'primary' }],
+    });
+    if (!r.value) return;
+    const token = session && session.access_token;
+    clearSession();
+    sync.status = 'idle';
+    renderSync();
+    if (token) authPost('logout', {}, token).catch(() => {});
+  }
+
+  document.addEventListener('submit', (e) => {
+    if (e.target && e.target.id === 'syncForm') { e.preventDefault(); syncAuth('login'); }
   });
 
   /* =====================================================================
@@ -1127,6 +1509,12 @@
         repeatMissed(el.closest('.missed-item').dataset.mid); break;
       case 'ignore':
         ignoreMissed(el.closest('.missed-item').dataset.mid); break;
+      case 'sync-now':
+        runSync(); break;
+      case 'sync-signup':
+        syncAuth('signup'); break;
+      case 'sync-logout':
+        syncLogout(); break;
       default: break;
     }
   });
@@ -1142,11 +1530,20 @@
   checkDayChange();
   checkGoals();
   render();
+  renderSync();
   setInterval(tick, 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+  const syncIfStale = (ms) => { if (session && Date.now() - sync.lastTry > ms) runSync(); };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { tick(); syncIfStale(5000); }
+    else if (sync.timer) runSync();          // Änderungen noch schnell hochladen, bevor iOS die App pausiert
+  });
   window.addEventListener('pageshow', tick);
-  window.addEventListener('focus', tick);
-  window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) { state = load(); render(); } });
+  window.addEventListener('focus', () => { tick(); syncIfStale(5000); });
+  window.addEventListener('online', () => runSync());
+  window.addEventListener('offline', () => { if (session) setSyncStatus('offline'); });
+  setInterval(() => { if (!document.hidden) syncIfStale(25000); }, 30000);
+  if (session) runSync();
+  window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) { state = load(); rememberAll(); safeRender(); } });
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('service-worker.js').catch(() => {}); });

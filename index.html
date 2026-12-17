@@ -49,13 +49,18 @@
 
       <section id="viewAll" hidden></section>
 
+      <section class="backup sync">
+        <h2>Synchronisierung</h2>
+        <div id="syncContent"></div>
+      </section>
+
       <section class="backup">
         <h2>Datensicherung</h2>
         <div class="backup-btns">
           <button type="button" class="btn ghost" data-act="export">Exportieren</button>
           <button type="button" class="btn ghost" data-act="import">Importieren</button>
         </div>
-        <p>Deine Aufgaben liegen nur auf diesem Gerät. iOS löscht Website-Daten, wenn du die App längere Zeit nicht nutzt. Sichere sie deshalb regelmäßig mit „Exportieren“. So überträgst du sie auch zwischen PC und iPhone.</p>
+        <p>Ohne Synchronisierung liegen deine Aufgaben nur auf diesem Gerät. iOS löscht Website-Daten, wenn du die App längere Zeit nicht nutzt. Sichere sie deshalb regelmäßig mit „Exportieren“.</p>
         <p>Der Ton bei erreichter Mindestzeit ertönt nur zuverlässig, solange die App geöffnet ist. Benachrichtigungen im Hintergrund bräuchten einen Server und sind nicht eingebaut.</p>
         <p>Tipp: Wische eine Karte nach links, um sie zu bearbeiten oder zu löschen. Am PC geht das auch mit einem Rechtsklick.</p>
       </section>
@@ -138,6 +143,7 @@
   </div>
 
   <input type="file" id="importFile" accept="application/json,.json" hidden>
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
