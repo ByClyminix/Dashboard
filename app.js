@@ -40,7 +40,8 @@
     let c = window.AUFGABEN_SYNC || {};
     const o = readJSON('aufgaben-sync-config');      // nur für Tests
     if (o && o.url && o.key) c = o;
-    const url = String(c.url || '').trim().replace(/\/+$/, '');
+    // Nur die Projekt-Adresse verwenden, auch wenn ein Pfad wie /rest/v1/ mitkopiert wurde.
+    const url = String(c.url || '').trim().replace(/\/+$/, '').replace(/\/(rest|auth)\/v1$/i, '');
     const key = String(c.key || '').trim();
     return /^https?:\/\//.test(url) && key ? { url, key } : null;
   }
