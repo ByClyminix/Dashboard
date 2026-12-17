@@ -53,6 +53,7 @@
   const sync = { running: false, again: false, timer: null, status: 'idle', message: '', lastTry: 0, lastAt: Number(localStorage.getItem(SYNC_LAST_KEY)) || null };
   let pendingRender = false;
   let editingNoteId = null;          // Notiz, die gerade im Editor offen ist
+  let noteOpen = false;              // Editor offen (als Fenster oder am PC neben der Liste)
 
   /* ---------- Datum ---------- */
   const pad = (n) => String(n).padStart(2, '0');
@@ -112,7 +113,7 @@
       wishes: [],
       deleted: {},                       // Löschmarken für den Abgleich: id -> Zeitpunkt
       missed: { date: null, items: [] },
-      ui: { tab: 'today', missedOpen: true, boughtOpen: false, groups: { daily: true, weekly: true, once: true } },
+      ui: { tab: 'today', missedOpen: true, boughtOpen: false, doneOpen: false, groups: { daily: true, weekly: true, once: true } },
     };
   }
 
@@ -313,6 +314,7 @@
         st.ui.tab = ['today', 'all', 'notes', 'wishes'].includes(s.ui.tab) ? s.ui.tab : 'today';
         st.ui.missedOpen = s.ui.missedOpen !== false;
         st.ui.boughtOpen = s.ui.boughtOpen === true;
+        st.ui.doneOpen = s.ui.doneOpen === true;
         st.ui.groups = { ...st.ui.groups, ...(s.ui.groups || {}) };
       }
     }
@@ -574,44 +576,49 @@
     const reached = minMs > 0 && el >= minMs;
     const isAmount = t.goal === 'amount';
 
-    const cls = ['card', 'swipe-card'];
+    const cls = ['card', 'swipe-card', 't-row'];
     if (done) cls.push('is-done');
     if (reached && !done) cls.push('is-reached');
 
     const lead = isAmount
       ? `<button type="button" class="qty" data-act="qty" aria-label="Menge eintragen">${qtyHTML(t)}</button>`
       : `<button type="button" class="check" data-act="toggle" role="checkbox" aria-checked="${done}" aria-label="Erledigt"><span class="box">${ICON.check}</span></button>`;
-    const stepper = isAmount
+    const stepper = isAmount && !done
       ? `<div class="stepper"><button type="button" class="step" data-act="minus" aria-label="Weniger">${ICON.minus}</button><button type="button" class="step" data-act="plus" aria-label="Mehr">${ICON.plus}</button></div>`
       : '';
-    const bar = isAmount ? `<div class="qty-bar"><div style="width:${Math.min(100, (t.amount / t.target) * 100)}%"></div></div>` : '';
+    const bar = isAmount && !done ? `<div class="qty-bar"><div style="width:${Math.min(100, (t.amount / t.target) * 100)}%"></div></div>` : '';
 
-    let left = '';
+    // Kleine Zeile unter dem Titel: Zeit nur, wenn sie läuft oder schon gezählt hat.
+    const sub = [];
     if (done) {
-      if (el > 0) left = `<span class="done-time">Erledigt in ${fmtDone(el)}</span>`;
+      if (el > 0) sub.push(`<span class="done-time">Erledigt in ${fmtDone(el)}</span>`);
     } else {
-      left = `<button type="button" class="tbtn play${running ? ' is-running' : ''}" data-act="${running ? 'pause' : 'play'}" aria-label="${running ? 'Pause' : 'Start'}"><span class="tb-in">${running ? ICON.pause : ICON.play}</span></button>
-        <span class="t-display">${timerText(t, el)}</span>
-        ${minMs ? `<span class="t-bar"><span style="width:${Math.min(100, (el / minMs) * 100)}%"></span></span>` : ''}
-        <button type="button" class="tbtn reset" data-act="reset" aria-label="Timer zurücksetzen"${el > 0 ? '' : ' hidden'}>${ICON.reset}</button>`;
-    }
-
-    let right = '';
-    if (!done) {
+      if (el > 0 || running) {
+        sub.push(`<span class="t-display">${timerText(t, el)}</span>`);
+        if (minMs) sub.push(`<span class="t-bar"><span style="width:${Math.min(100, (el / minMs) * 100)}%"></span></span>`);
+        sub.push(`<button type="button" class="tbtn reset" data-act="reset" aria-label="Timer zurücksetzen"${el > 0 ? '' : ' hidden'}>${ICON.reset}</button>`);
+      } else if (minMs) {
+        sub.push(`<span>mind. ${t.minMinutes} Min</span>`);
+      }
       if (t.type === 'once' && t.date < today) {
         const n = daysBetween(t.date, today);
-        right = `<span class="due due-over">Überfällig seit ${n} ${n === 1 ? 'Tag' : 'Tagen'}</span>`;
+        sub.push(`<span class="due due-over">Überfällig seit ${n} ${n === 1 ? 'Tag' : 'Tagen'}</span>`);
       } else if (t.deadline) {
         const d = deadlineInfo(t);
-        right = `<span class="due ${d.cls}" data-deadline>${d.text}</span>`;
+        sub.push(`<span class="due ${d.cls}" data-deadline>${d.text}</span>`);
       }
     }
-    const meta = left || right ? `<div class="card-meta"><div class="t-left">${left}</div>${right}</div>` : '';
+
+    // Timer-Knopf rechts: bei Abhak-Aufgaben immer, bei Mengen nur mit Mindestzeit oder gezählter Zeit.
+    const showPlay = !done && (!isAmount || minMs > 0 || el > 0);
+    const play = showPlay
+      ? `<button type="button" class="tbtn play${running ? ' is-running' : ''}" data-act="${running ? 'pause' : 'play'}" aria-label="${running ? 'Timer pausieren' : 'Timer starten'}"><span class="tb-in">${running ? ICON.pause : ICON.play}</span></button>`
+      : '';
 
     return `<div class="row" data-id="${esc(t.id)}">${actionsHTML()}
       <article class="${cls.join(' ')}">
-        <div class="card-main">${lead}<div class="title">${typeIco(t.type)}<span class="title-text">${esc(t.title)}</span></div>${stepper}</div>
-        ${bar}${meta}
+        <div class="card-main">${lead}<div class="title"><span class="title-text">${esc(t.title)}</span>${sub.length ? `<div class="t-sub">${sub.join('')}</div>` : ''}</div>${play}${stepper}</div>
+        ${bar}
       </article></div>`;
   }
 
@@ -648,6 +655,13 @@
       b.classList.toggle('active', on);
       b.setAttribute('aria-selected', String(on));
     });
+    // Zähler in der Seitenleiste (nur am PC sichtbar)
+    const cnt = (n) => (n ? String(n) : '');
+    $('#cntToday').textContent = cnt(list.length - done);
+    $('#cntAll').textContent = cnt(state.tasks.length);
+    $('#cntNotes').textContent = cnt(state.notes.length);
+    $('#cntWishes').textContent = cnt(state.wishes.filter((w) => !w.bought).length);
+    $('#sideAddLabel').textContent = { notes: 'Neue Notiz', wishes: 'Neuer Wunsch' }[state.ui.tab] || 'Neue Aufgabe';
   }
 
   function renderTime() {
@@ -678,19 +692,31 @@
 
   function renderToday() {
     const listEl = $('#todayList');
-    const animate = listEl.offsetParent !== null && !reducedMotion();
+    const doneEl = $('#todayDone');
+    const view = $('#viewToday');
+    const animate = view.offsetParent !== null && !reducedMotion();
     const before = new Map();
-    if (animate) $$('.row', listEl).forEach((r) => before.set(r.dataset.id, r.getBoundingClientRect().top));
+    if (animate) $$('.row', view).forEach((r) => { if (r.offsetParent) before.set(r.dataset.id, r.getBoundingClientRect().top); });
 
     const tasks = todayTasks();
-    listEl.innerHTML = tasks.map(todayCardHTML).join('');
+    const open = tasks.filter((t) => !isDone(t));
+    const done = tasks.filter(isDone);
+    listEl.innerHTML = open.map(todayCardHTML).join('');
+    const isOpen = state.ui.doneOpen;
+    doneEl.innerHTML = done.length ? `<section class="done-group">
+        <button type="button" class="done-head" data-act="done-toggle" aria-expanded="${isOpen}">
+          <span>Erledigt · ${done.length}</span>${ICON.chevron}
+        </button>
+        <div class="box-list"${isOpen ? '' : ' hidden'}>${done.map(todayCardHTML).join('')}</div>
+      </section>` : '';
+    $('#allDone').hidden = !(open.length === 0 && done.length > 0);
     $('#empty').hidden = tasks.length > 0;
 
     // FLIP: Karten gleiten in ca. 200 ms an ihren neuen Platz
     if (animate && before.size) {
-      $$('.row', listEl).forEach((r) => {
+      $$('.row', view).forEach((r) => {
         const b = before.get(r.dataset.id);
-        if (b === undefined) return;
+        if (b === undefined || !r.offsetParent) return;
         const dy = b - r.getBoundingClientRect().top;
         if (Math.abs(dy) > 1 && r.animate) {
           r.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }], { duration: 200, easing: 'ease-out' });
@@ -714,9 +740,10 @@
         <button type="button" class="group-head" data-act="group-toggle" data-g="${type}" aria-expanded="${open}">
           ${typeIco(type)}<span>${TYPE_LABEL[type]}</span><span class="count">${list.length}</span>${ICON.chevron}
         </button>
-        <div class="list"${open ? '' : ' hidden'}>
-          ${list.length ? list.map(allCardHTML).join('') : `<p class="group-empty">${empty}</p>`}
-        </div></section>`;
+        ${list.length
+          ? `<div class="box-list"${open ? '' : ' hidden'}>${list.map(allCardHTML).join('')}</div>`
+          : `<p class="group-empty"${open ? '' : ' hidden'}>${empty}</p>`}
+        </section>`;
     });
     view.innerHTML = groups.join('');
   }
@@ -765,7 +792,7 @@
       ? { act: 'pin', icon: ICON.pin, label: 'Lösen' }
       : { act: 'pin', icon: ICON.pin, label: 'Anheften' };
     return `<div class="row" data-id="${esc(n.id)}" data-kind="note">${actionsHTML(pinTop)}
-      <article class="card swipe-card note-card${n.pinned ? ' is-pinned' : ''}" data-act="open-note">
+      <article class="card swipe-card note-card${n.pinned ? ' is-pinned' : ''}${noteOpen && n.id === editingNoteId ? ' is-active' : ''}" data-act="open-note">
         <div class="note-head">${n.pinned ? `<span class="note-pin" aria-label="Angeheftet">${ICON.pin}</span>` : ''}<span class="note-head-text">${linkify(head)}</span></div>
         ${body ? `<div class="note-preview">${linkify(body)}</div>` : ''}
         <div class="note-date">${fmtStamp(n.editedAt)}</div>
@@ -821,8 +848,31 @@
         <button type="button" class="group-head" data-act="bought-toggle" aria-expanded="${isOpen}">
           <span>Gekauft</span><span class="count">${bought.length}</span>${ICON.chevron}
         </button>
-        <div class="list"${isOpen ? '' : ' hidden'}>${bought.map(wishCardHTML).join('')}</div>
+        <div class="box-list wish-grid"${isOpen ? '' : ' hidden'}>${bought.map(wishCardHTML).join('')}</div>
       </section>` : '';
+  }
+
+  /* =====================================================================
+     Rechte Spalte am PC: Schnellnotiz, Notizen, Wünsche
+     ===================================================================== */
+  const wideMQ = window.matchMedia('(min-width: 1000px)');
+  const railMQ = window.matchMedia('(min-width: 1240px)');
+  const railVisible = () => railMQ.matches && (state.ui.tab === 'today' || state.ui.tab === 'all');
+
+  function renderRail() {
+    document.body.classList.toggle('rail-on', railVisible());
+    if (!railVisible()) return;
+    const notes = state.notes.slice().sort((a, b) => (b.pinned - a.pinned) || (b.editedAt - a.editedAt)).slice(0, 5);
+    $('#railNotes').innerHTML = notes.length
+      ? notes.map((n) => `<button type="button" class="rail-item" data-act="rail-note" data-id="${esc(n.id)}">${n.pinned ? ICON.pin : ''}<span class="ri-text">${esc(noteParts(n).head || 'Notiz')}</span><span class="ri-side">${fmtStamp(n.editedAt).replace(/^Heute, /, '')}</span></button>`).join('')
+      : '<p class="rail-empty">Noch keine Notizen.</p>';
+    const open = state.wishes.filter((w) => !w.bought).sort((a, b) => (b.important - a.important) || (b.createdAt - a.createdAt));
+    const sum = open.reduce((s, w) => s + (w.price || 0), 0);
+    $('#railWishSum').textContent = sum > 0 ? eur.format(sum) : 'alle ›';
+    $('#railWishes').innerHTML = open.length
+      ? open.slice(0, 5).map((w) => `<button type="button" class="rail-item" data-act="tab" data-tab="wishes"><span class="ri-text">${esc(w.name)}</span>${w.important ? `<span class="wish-star" aria-label="Wichtig">${ICON.star}</span>` : ''}<span class="ri-side">${w.price !== null ? eur.format(w.price) : ''}</span></button>`).join('')
+        + (open.length > 5 ? `<p class="rail-empty">und ${open.length - 5} weitere</p>` : '')
+      : '<p class="rail-empty">Keine offenen Wünsche.</p>';
   }
 
   function render() {
@@ -839,6 +889,7 @@
     else if (tab === 'all') renderAll();
     else if (tab === 'notes') renderNotes();
     else renderWishes();
+    renderRail();
   }
 
   /* ---------- Tick: nur Anzeigen aktualisieren, nichts hochzählen ---------- */
@@ -1111,19 +1162,36 @@
   const anyOverlay = () => ['#sheet', '#dialog', '#noteSheet', '#wishSheet'].some((s) => !$(s).hidden);
   let noteSaveT = null;
 
+  const notePanel = $('.note-panel');
+  // Am PC im Reiter Notizen steht der Editor neben der Liste, sonst als Fenster.
+  const noteDocked = () => wideMQ.matches && state.ui.tab === 'notes';
+
+  function placeNotePanel() {
+    const docked = noteDocked();
+    if (docked && notePanel.parentElement !== $('#noteDock')) $('#noteDock').appendChild(notePanel);
+    if (!docked && notePanel.parentElement !== $('#noteSheet')) $('#noteSheet').appendChild(notePanel);
+    notePanel.hidden = !noteOpen;
+    $('#noteDockEmpty').hidden = noteOpen;
+    $('#noteSheet').hidden = docked || !noteOpen;
+    document.body.style.overflow = !docked && noteOpen ? 'hidden' : '';
+    notePanel.setAttribute('aria-modal', String(!docked));
+  }
+
   function openNote(note) {
+    if (noteOpen) finishNote();             // vorherige Notiz speichern
     closeOpenRow(false);
+    noteOpen = true;
     editingNoteId = note ? note.id : null;
     $('#nTitle').value = note ? note.title : '';
     $('#nText').value = note ? note.text : '';
     $('#nStatus').textContent = note ? `Geändert ${fmtStamp(note.editedAt)}` : '';
     updateNoteLinks();
-    $('#noteSheet').hidden = false;
-    document.body.style.overflow = 'hidden';
+    placeNotePanel();
+    if (noteDocked()) renderNotes();        // gewählte Notiz in der Liste markieren
     const ta = $('#nText');
-    // Neue Notiz: sofort lostippen. Bestehende: Cursor ans Ende, Tastatur erst beim Antippen.
-    if (!note) ta.focus();
-    else ta.setSelectionRange(ta.value.length, ta.value.length);
+    // Neue Notiz: sofort lostippen. Bestehende: Cursor ans Ende, Tastatur erst beim Antippen (am PC gleich).
+    if (!note || noteDocked()) ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
   }
 
   function updateNoteLinks() {
@@ -1138,7 +1206,7 @@
   function flushNote() {
     clearTimeout(noteSaveT);
     noteSaveT = null;
-    if ($('#noteSheet').hidden) return;
+    if (!noteOpen) return;
     const title = $('#nTitle').value;
     const text = $('#nText').value;
     let n = editingNoteId ? state.notes.find((x) => x.id === editingNoteId) : null;
@@ -1157,6 +1225,8 @@
     n.editedAt = Date.now();
     save();
     $('#nStatus').textContent = 'Gespeichert';
+    // Am PC die Liste daneben gleich mitziehen.
+    if (noteDocked() && !drag && !openRowEl) { renderNotes(); renderHeader(); }
   }
 
   function onNoteInput() {
@@ -1168,8 +1238,8 @@
   $('#nText').addEventListener('input', onNoteInput);
   $('#nTitle').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#nText').focus(); } });
 
-  function closeNote() {
-    if ($('#noteSheet').hidden) return;
+  // Speichern, leere Notiz verwerfen und den Editor-Zustand beenden (ohne Anzeige).
+  function finishNote() {
     flushNote();
     const n = editingNoteId ? state.notes.find((x) => x.id === editingNoteId) : null;
     if (n && !n.title.trim() && !n.text.trim()) {     // leer geworden: verwerfen
@@ -1177,12 +1247,20 @@
       save();
     }
     editingNoteId = null;
+    noteOpen = false;
     scheduleSync(300);           // Änderungen vom anderen Gerät, die beim Tippen warten mussten
-    $('#noteSheet').hidden = true;
-    document.body.style.overflow = '';
+  }
+
+  function closeNote() {
+    if (!noteOpen) return;
+    finishNote();
+    placeNotePanel();
     document.activeElement && document.activeElement.blur();
     render();
   }
+
+  // Bildschirm wird breiter oder schmaler: Editor an die richtige Stelle setzen.
+  wideMQ.addEventListener('change', () => { if (noteOpen) placeNotePanel(); });
   $('#nDone').addEventListener('click', closeNote);
   $('#noteSheet').addEventListener('click', (e) => { if (e.target.id === 'noteSheet') closeNote(); });
   $('#nToTask').addEventListener('click', () => {
@@ -1202,10 +1280,34 @@
       buttons: [{ label: 'Abbrechen', value: false }, { label: 'Löschen', value: true, style: 'danger' }],
     });
     if (!r.value) return;
+    if (noteOpen && editingNoteId === n.id) {          // gerade offen: Editor schließen, ohne zu speichern
+      clearTimeout(noteSaveT);
+      editingNoteId = null;
+      noteOpen = false;
+      placeNotePanel();
+    }
     state.notes = state.notes.filter((x) => x !== n);
     save();
     render();
   }
+
+  /* Schnellnotiz in der rechten Spalte: Enter speichert, Umschalt + Enter macht eine neue Zeile. */
+  function saveQuickNote() {
+    const ta = $('#quickNote');
+    const text = ta.value.trim();
+    if (!text) return;
+    const now = Date.now();
+    state.notes.push({ id: 'n-' + uid(), title: '', text: text.slice(0, 50000), pinned: false, createdAt: now, editedAt: now, updatedAt: now });
+    ta.value = '';
+    save();
+    $('#quickHint').textContent = 'Gespeichert';
+    setTimeout(() => { $('#quickHint').textContent = 'Enter speichert, Umschalt + Enter für eine neue Zeile'; }, 1800);
+    renderHeader();
+    renderRail();
+  }
+  $('#quickNote').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); saveQuickNote(); }
+  });
 
   /* =====================================================================
      Wunsch-Formular
@@ -1686,14 +1788,32 @@
   function setSyncStatus(status, message = '') {
     sync.status = status;
     sync.message = message;
+    renderSideSync();
     const el = $('#syncStatus');
     if (!el) return;
     el.textContent = syncStatusText();
     el.className = `sync-status is-${status}`;
   }
 
+  // Kurzer Status unten in der Seitenleiste (PC)
+  function renderSideSync() {
+    let text, cls;
+    if (!syncCfg) { text = 'Sync nicht eingerichtet'; cls = ''; }
+    else if (!session) { text = 'Sync: nicht angemeldet'; cls = ''; }
+    else {
+      ({ text, cls } = {
+        busy: { text: 'Synchronisiere …', cls: 'is-busy' },
+        offline: { text: 'Offline', cls: 'is-offline' },
+        error: { text: 'Sync-Fehler', cls: 'is-error' },
+      }[sync.status] || { text: 'Synchronisiert', cls: 'is-ok' });
+    }
+    $('#sideSync').textContent = text;
+    $('#sideSyncDot').className = `dot ${cls}`;
+  }
+
   function renderSync() {
     const box = $('#syncContent');
+    renderSideSync();
     if (!syncCfg) {
       box.innerHTML = '<p>Noch nicht eingerichtet. Wie das geht, steht in der Anleitung im Abschnitt „Synchronisierung“.</p>';
       return;
@@ -1925,7 +2045,21 @@
     switch (act) {
       case 'tab':
         if (state.ui.tab === el.dataset.tab) break;
+        if (noteOpen) closeNote();
         state.ui.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); break;
+      case 'rail-note': {
+        const n = state.notes.find((x) => x.id === el.dataset.id);
+        state.ui.tab = 'notes'; save(); render(); window.scrollTo(0, 0);
+        if (n) openNote(n);
+        break;
+      }
+      case 'goto': {
+        const target = document.getElementById(el.dataset.target);
+        if (target) target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+        break;
+      }
+      case 'done-toggle':
+        state.ui.doneOpen = !state.ui.doneOpen; save(); renderToday(); break;
       case 'add':
         if (state.ui.tab === 'notes') openNote(null);
         else if (state.ui.tab === 'wishes') openWish(null);
@@ -1980,10 +2114,17 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    // Taste N am PC: etwas Neues anlegen (nicht beim Tippen in einem Feld)
+    if ((e.key === 'n' || e.key === 'N') && !e.ctrlKey && !e.metaKey && !e.altKey && !anyOverlay()
+        && !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]'))) {
+      e.preventDefault();
+      $('#sideAdd').click();
+      return;
+    }
     if (e.key !== 'Escape') return;
     if (!$('#dialog').hidden) finishDialog(null);
     else if (!$('#sheet').hidden) closeForm();
-    else if (!$('#noteSheet').hidden) closeNote();
+    else if (noteOpen) closeNote();
     else if (!$('#wishSheet').hidden) closeWish();
     else closeOpenRow();
   });
@@ -2007,6 +2148,7 @@
   if (session) runSync();
   window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) { state = load(); rememberAll(); safeRender(); } });
   $('#noteSearch').addEventListener('input', () => { closeOpenRow(false); renderNotes(); });
+  railMQ.addEventListener('change', renderRail);
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('service-worker.js').catch(() => {}); });

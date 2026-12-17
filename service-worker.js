@@ -1,6 +1,6 @@
 /* Service Worker: speichert alle Dateien zwischen, damit die App offline startet.
    Online wird immer zuerst die neueste Version geladen (so kommen Updates sofort an). */
-const CACHE = 'aufgaben-v3';
+const CACHE = 'aufgaben-v4';
 const ASSETS = [
   './',
   './index.html',
